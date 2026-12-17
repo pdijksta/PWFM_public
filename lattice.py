@@ -2,12 +2,14 @@ from collections import OrderedDict
 import os
 import itertools
 import warnings
-import scipy
 import numpy as np
 from scipy.constants import c
 
 from . import h5_storage
 from . import config
+
+sqrt = np.emath.sqrt
+sin, cos, sinh, cosh = np.sin, np.cos, np.sinh, np.cosh
 
 def transferMatrixDrift66(Ld):
     Md1 = [[1, Ld, 0, 0, 0, 0],
@@ -20,8 +22,6 @@ def transferMatrixDrift66(Ld):
 
 def transferMatrixQuad66(Lq, kini):
     # Using complex numbers, this method is valid for positive as well as negative k values
-    sin, cos, sqrt = scipy.sin, scipy.cos, scipy.sqrt # numpy trigonometric functions do not work
-
     kinix = kini
     kiniy = -kini
     phi10x = Lq * sqrt(kinix)
@@ -42,8 +42,6 @@ def transferMatrixQuad66(Lq, kini):
 
 def transferMatrixSkewQuad66(Lq, kini):
     # Wiedemann 4th edition p.671
-    sin, cos, sqrt = scipy.sin, scipy.cos, scipy.sqrt # numpy trigonometric functions do not work
-    sinh, cosh = scipy.sinh, scipy.cosh
     if kini == 0:
         Mq10 = transferMatrixDrift66(Lq)
     else:
@@ -101,8 +99,6 @@ def transferMatrixBend66(Lb, angle, orientation):
     return outp
 
 def transferMatrixQuad66_arr(Lq, kini):
-    sin, cos, sqrt = scipy.sin, scipy.cos, scipy.sqrt
-
     kinix = kini
     kiniy = -kini
     phi10x = Lq * sqrt(kinix)
@@ -136,8 +132,9 @@ class Lattice:
             ('delta', 5),
             ))
 
-    def __init__(self, math5_file, dims=6, allow_inverse=True):
+    def __init__(self, math5_file, dims=6, allow_inverse=True, time_factor=c):
         self.dims = dims
+        self.time_factor = time_factor
         self.allow_inverse = allow_inverse
         self.math5_file = math5_file
         mat = self.mat = h5_storage.loadH5Recursive(math5_file)['page1']
@@ -187,9 +184,9 @@ class Lattice:
                     # elegant uses s for the 5th coordinate (S5). Here we transform the matrix to time.
                     factor = 1
                     if n_row == 5:
-                        factor /= c
+                        factor /= self.time_factor
                     if n_col == 5:
-                        factor *= c
+                        factor *= self.time_factor
                     ele_matrix[n_row-1,n_col-1] = columns['R%i%i' % (n_row, n_col)][n_element] * factor
                 single_matrices.append(ele_matrix)
             element_status.append(_element_status)
@@ -262,12 +259,52 @@ class Lattice:
                 'alphay': alphay,
                 }
 
-def generated_lattice(h5_file, quad_k1l_dict):
-    lat = Lattice(os.path.join(os.path.dirname(__file__), h5_file))
+def generated_lattice(h5_file, quad_k1l_dict, **kwargs):
+    lat = Lattice(os.path.join(os.path.dirname(__file__), h5_file), **kwargs)
     lat.generate(quad_k1l_dict)
     return lat
 
-def get_beamline_lattice(beamline, quad_k1l_dict):
+def get_beamline_lattice(beamline, quad_k1l_dict, **kwargs):
     filename = config.beamline_lat_files[beamline]
-    return generated_lattice(filename, quad_k1l_dict)
+    return generated_lattice(filename, quad_k1l_dict, **kwargs)
+
+def loadSnap(filename):
+    res={}
+    with open(filename,'r') as fid:
+        lines=fid.readlines()
+        for line in lines[1:]:
+            split = line.split(',')
+            pv = split[0].strip()
+            try:
+                val = split[1].split('"val":')[1].split('}')[0]
+            except:
+                print(split)
+                continue
+            if '.' in val:
+                res[pv]=float(val)
+            else:
+                res[pv]= val
+    return res
+
+def matrix_from_snap(beamline, snapshotfile, from_, to):
+    snapshot = loadSnap(snapshotfile)
+    filename = config.beamline_lat_files[beamline]
+    filename = os.path.join(os.path.dirname(__file__), filename)
+    lat = Lattice(filename, dims=6)
+
+    quad_names = lat.quad_names
+    quad_k1l_dict = {}
+    for quad_name0 in quad_names:
+        if 'MQUP' in quad_name0:
+            k1l = 0
+        else:
+            quad_name = quad_name0.replace('.Q', '')
+            ch = quad_name.replace('.', '-')+':K1L-SET'
+            k1l = snapshot[ch]
+        quad_k1l_dict[quad_name0] = k1l
+
+    lat.generate(quad_k1l_dict, assert0=True)
+
+    mat = lat.get_matrix(from_, to)
+    return lat, mat
 

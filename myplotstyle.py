@@ -14,11 +14,13 @@ def myprint(*args, **kwargs):
 def set_fontsizes(fontsize):
     plt.rc('font', size=fontsize)
 
-def figure(title='', figsize=(12, 10), **kwargs):
+def figure(title='', figsize=(12, 10), constrained_layout=False, **kwargs):
     fig = plt.figure(figsize=figsize, **kwargs)
     fig.canvas.manager.set_window_title(title)
     fig.patch.set_facecolor('w')
     plt.suptitle(title, fontsize=16)
+    if constrained_layout:
+        fig.set_constrained_layout(True)
     #fig.subplots_adjust(left=0.07, right=0.80, wspace=0.5)
     return fig
 
@@ -49,7 +51,7 @@ def colorprog(ctr, max_ctr_or_list, colormap='hsv'):
     else:
         return plt.get_cmap(colormap)(ctr/max_ctr_or_list)
 
-def saveall(basepath, hspace=None, wspace=None, trim=True, figs=None, ending='.png', transparent=False, empty_suptitle=True, bottom=None, top=None, left=None, right=None, **kwargs):
+def saveall(basepath, hspace=None, wspace=None, trim=True, figs=None, ending='.png', transparent=False, empty_suptitle=True, bottom=None, top=None, left=None, right=None, subplot_adjust=True, **kwargs):
 
     if figs is None:
         numbs = plt.get_fignums()
@@ -58,7 +60,8 @@ def saveall(basepath, hspace=None, wspace=None, trim=True, figs=None, ending='.p
 
     for num in numbs:
         fig = plt.figure(num)
-        fig.subplots_adjust(hspace=hspace, wspace=wspace, bottom=bottom, top=top, left=left, right=right)
+        if not fig.get_constrained_layout() and subplot_adjust:
+            fig.subplots_adjust(hspace=hspace, wspace=wspace, bottom=bottom, top=top, left=left, right=right)
 
         title = fig.canvas.manager.get_window_title()
         if empty_suptitle:
@@ -72,20 +75,20 @@ def saveall(basepath, hspace=None, wspace=None, trim=True, figs=None, ending='.p
             os.system(cmd)
         myprint('Saved fig %i with title %s in %s' % (num, title, path))
 
-def subplot_factory(ny, nx, grid=True):
+def subplot_factory(ny, nx, grid=True, title_fs=None, label_fs=None):
     _sciy = sciy
     _scix = scix
 
-    def subplot(x, grid=grid, title=None, xlabel=None, ylabel=None, sciy=False, scix=False, sharex=None, sharey=None, title_fs=None, **kwargs):
+    def subplot(x, grid=grid, title=None, xlabel=None, ylabel=None, sciy=False, scix=False, sharex=None, sharey=None, title_fs=title_fs, **kwargs):
         sp = plt.subplot(ny, nx, x, sharex=sharex, sharey=sharey, **kwargs)
         if grid:
             sp.grid(True)
         if title:
             sp.set_title(title, fontsize=title_fs)
         if xlabel:
-            sp.set_xlabel(xlabel)
+            sp.set_xlabel(xlabel, fontsize=label_fs)
         if ylabel:
-            sp.set_ylabel(ylabel)
+            sp.set_ylabel(ylabel, fontsize=label_fs)
         if sciy:
             _sciy(sp)
         if scix:
@@ -94,7 +97,7 @@ def subplot_factory(ny, nx, grid=True):
     return subplot
 
 pdijksta_dir = os.path.expanduser('~/plots/')
-re_script = re.compile('^(\d{3}[a-z]?_.{4})')
+re_script = re.compile(r'^(\d{3}[a-z]?_.{4})')
 
 def get_file_title(fig, title=None):
     if title is None:

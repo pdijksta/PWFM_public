@@ -11,6 +11,15 @@ from . import myplotstyle as ms
 
 default_cutoff = config.get_default_forward_options()['screen_cutoff']
 
+def sort_axes(images, x_axis, y_axis):
+    if x_axis[1] < x_axis[0]:
+        x_axis = x_axis[::-1]
+        images = images[:,::-1]
+    if y_axis[1] < y_axis[0]:
+        y_axis = y_axis[::-1]
+        images = images[::-1]
+    return images, x_axis, y_axis
+
 def get_median(projx, method, output):
     """
     From list of projections, return the median one
@@ -145,12 +154,13 @@ class DataLoaderBase:
         subtract_absolute = self.data_loader_options['subtract_absolute']
         void_cutoff = self.data_loader_options['void_cutoff']
         max_intensity = self.data_loader_options['max_intensity']
+        center_com = self.data_loader_options['center_com']
 
         if max_intensity is not None:
             images = np.clip(images, None, max_intensity)
 
-        if subtract_quantile and subtract_absolute:
-            raise ValueError('Cannot specify both absolute and quantile subtractions!')
+        #if subtract_quantile and subtract_absolute:
+        #    raise ValueError('Cannot specify both absolute and quantile subtractions!')
 
         def _cutX(lim1, lim2):
             mask = np.logical_and(x_axis_m >= lim1, x_axis_m <= lim2)
@@ -173,7 +183,41 @@ class DataLoaderBase:
             np.clip(images-subtract_absolute, 0, None, out=images)
         if subtract_quantile:
             for image in images:
-                np.clip(image - np.quantile(image, subtract_quantile), 0, None, out=image)
+                cutoff = np.quantile(image, subtract_quantile)
+                np.clip(image - cutoff, 0, None, out=image)
+
+        if center_com:
+            len_x = len(x_axis_m)
+            indices_x = np.arange(len_x)
+            mean_x = int(indices_x.mean())
+            new_images = np.zeros_like(images)
+            for ctr, (image, new_image) in enumerate(zip(images, new_images)):
+                projx = image.sum(axis=0)
+                com_x = int(round(np.sum(indices_x*projx)/np.sum(projx)))
+                shift_x = mean_x - com_x
+                if shift_x > 0:
+                    new_image[:,shift_x:] = image[:,:-shift_x]
+                elif shift_x < 0:
+                    new_image[:,:-shift_x] = image[:,shift_x:]
+                else:
+                    new_image[:] = image[:]
+            images = new_images
+            new_images = np.zeros_like(images)
+
+            len_y = len(y_axis_m)
+            indices_y = np.arange(len_y)
+            mean_y = int(indices_y.mean())
+            for ctr, (image, new_image) in enumerate(zip(images, new_images)):
+                projy = image.sum(axis=1)
+                com_y = int(round(np.sum(indices_y*projy)/np.sum(projy)))
+                shift_y = mean_y - com_y
+                if shift_y > 0:
+                    new_image[shift_y:] = image[:-shift_y]
+                elif shift_y < 0:
+                    new_image[:-shift_y] = image[shift_y:]
+                else:
+                    new_image[:] = image[:]
+            images = new_images
 
         if void_cutoff is not None and any(void_cutoff):
             image_sum = images.sum(axis=0)
@@ -206,8 +250,13 @@ class DataLoaderBase:
 
     def init_screen_distributions(self, dimension):
         self.sd_dict[dimension] = {'sd': [], 'mean': [], 'rms': []}
-        for img in self.images:
-            sd = img.get_screen_dist(dimension)
+        for n_img in range(len(self.image_data)):
+            if self.images:
+                sd = self.images[n_img].get_screen_dist(dimension)
+            else:
+                axis = self.x_axis_m if dimension == 'X' else self.y_axis_m
+                proj = self.image_data[n_img].sum(axis=(0 if dimension == 'X' else 1))
+                sd = beam_profile.ScreenDistribution(axis, proj, total_charge=self.charge[n_img])
             if self.data_loader_options['screen_cutoff_relative']:
                 nn = self.data_loader_options['screen_cutoff_edge_points']
                 edge1 = np.max(sd.intensity[:nn])
@@ -223,7 +272,7 @@ class DataLoaderBase:
         self.sd_dict[dimension]['mean'] = np.array(self.sd_dict[dimension]['mean'])
         self.sd_dict[dimension]['rms'] = np.array(self.sd_dict[dimension]['rms'])
 
-    def plot_all(self, ny, nx, title=None, only_one_fig=False, figsize=(12,10), plot_kwargs={}, subplots_adjust_kwargs={}):
+    def plot_all(self, ny, nx, title=None, only_one_fig=False, figsize=(12,10), plot_kwargs={}, subplots_adjust_kwargs={}, xlabel='$x$ (mm)', ylabel='$y$ (mm)'):
         fig_ctr = 0
         sp_ctr = np.inf
         figs = []
@@ -233,6 +282,7 @@ class DataLoaderBase:
                 if fig_ctr > 0 and only_one_fig:
                     break
                 fig = ms.figure(title, figsize=figsize)
+                fig.set_constrained_layout(True)
                 if subplots_adjust_kwargs:
                     fig.subplots_adjust(**subplots_adjust_kwargs)
                 figs.append(fig)
@@ -240,7 +290,7 @@ class DataLoaderBase:
                 subplot = ms.subplot_factory(ny, nx, False)
                 sp_ctr = 1
                 all_sps.append([])
-            sp = subplot(sp_ctr, title='Image %i' % n_image, xlabel='x (mm)', ylabel='y (mm)')
+            sp = subplot(sp_ctr, title='Image %i' % n_image, xlabel=xlabel, ylabel=ylabel)
             sp_ctr += 1
             image.plot_img_and_proj(sp, **plot_kwargs)
             all_sps[fig_ctr-1].append(sp)
@@ -251,11 +301,13 @@ class DataLoaderBase:
 class DataLoaderSimple(DataLoaderBase):
     def __init__(self, image_data, x_axis_m, y_axis_m, charge, energy_eV, data_loader_options):
         DataLoaderBase.__init__(self)
+        assert x_axis_m[1] > x_axis_m[0]
+        assert y_axis_m[1] > y_axis_m[0]
         self.image_data = image_data
         self.x_axis_m = x_axis_m
         self.y_axis_m = y_axis_m
-        self.charge = charge
-        self.energy_eV = energy_eV
+        self.charge = charge if hasattr(charge, '__len__') else np.ones(len(image_data))*charge
+        self.energy_eV = energy_eV if hasattr(energy_eV, '__len__') else np.ones(len(image_data))*energy_eV
         self.data_loader_options = data_loader_options
 
 

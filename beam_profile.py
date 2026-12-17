@@ -5,6 +5,8 @@ from .gaussfit import GaussFit
 from . import blmeas
 from . import config
 
+trapz = np.trapezoid if hasattr(np, 'trapezoid') else np.trapz
+
 def _mean(xx, yy):
     s1 = np.sum(xx*yy)
     s2 = np.sum(yy)
@@ -225,7 +227,7 @@ class Profile:
 
     @property
     def integral(self):
-        return np.trapz(self._yy, self._xx)
+        return trapz(self._yy, self._xx)
 
     def smoothen(self, gauss_sigma, extend=True):
         if gauss_sigma is None or gauss_sigma == 0:
@@ -248,14 +250,26 @@ class Profile:
 
     def center(self, type_='Gauss'):
         if type_ == 'Gauss':
-            self._xx = self._xx - self.gaussfit.mean
+            delta = self.gaussfit.mean
         elif type_ == 'Mean':
-            self._xx = self._xx - self.mean()
+            delta = self.mean()
         elif type_ == 'Max':
             index = np.argmax(self._yy).squeeze()
-            self._xx = self._xx - self._xx[index]
+            delta = self._xx[index]
         else:
             raise ValueError(type_)
+        self._xx = self._xx - delta
+        return delta
+
+    def cross_correlate_shift(self, other, apply=True):
+        assert np.all(self._xx == other._xx)
+        corr = np.correlate(other._yy, self._yy, mode='full')
+        index_max = np.argmax(corr)
+        n_delta = len(corr)//2 - index_max
+        delta = (self._xx[1]-self._xx[0])*n_delta
+        if apply:
+            self._xx = self._xx - delta
+        return delta
 
     def scale_xx(self, scale_factor, keep_range=False):
         new_xx = self._xx * scale_factor
@@ -317,7 +331,7 @@ class ScreenDistribution(Profile):
             norm = abs(self.total_charge)
         self._yy = self._yy / self.integral * norm
 
-    def plot_standard(self, sp, show_mean=False, y_factor=1e9, **kwargs):
+    def plot_standard(self, sp, show_mean=False, y_factor=1e9, x_factor=1e3, **kwargs):
         if self._yy[0] != 0:
             diff = self._xx[1] - self._xx[0]
             x = np.concatenate([[self._xx[0] - diff], self._xx])
@@ -330,16 +344,16 @@ class ScreenDistribution(Profile):
             x = np.concatenate([x, [x[-1] + diff]])
             y = np.concatenate([y, [0.]])
 
-        factor = np.abs(self.total_charge /np.trapz(y, x))
+        factor = np.abs(self.total_charge/trapz(y, x))
         #try:
-        #    integral = np.trapz(y*factor, x)
+        #    integral = trapz(y*factor, x)
         #    print('total_charge', self.total_charge, 'factor', factor, 'integral', integral, 'label', kwargs['label'])
         #except:
         #    pass
-        outp = sp.plot(x*1e3, y*y_factor*factor, **kwargs)
+        outp = sp.plot(x*x_factor, y*y_factor*factor, **kwargs)
         if show_mean:
             color = outp[0].get_color()
-            sp.axvline(self.mean()*1e3, ls='--', color=color)
+            sp.axvline(self.mean()*x_factor, ls='--', color=color)
         return outp
 
     def to_dict_custom(self):

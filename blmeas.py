@@ -4,9 +4,14 @@ import copy
 import numpy as np
 
 from . import beam_profile
+from . import gaussfit
+from . import image_analysis
+from . import plot_results
 from . import config
 from . import data_loader
 from . import h5_storage
+
+trapz = np.trapezoid if hasattr(np, 'trapezoid') else np.trapz
 
 def tilt_reconstruction2(profile1, profile2):
     # Algorithm by H. Loos, as described in Schmidt et al., Benchmarking coherent radiation spectroscopy as a tool for high-resolution bunch shape reconstruction at free-electron lasers,PRAB 23, 062801 (2020) https://doi.org/10.1103/PhysRevAccelBeams.23.062801
@@ -27,6 +32,7 @@ def tilt_reconstruction2(profile1, profile2):
     x_interp_plus = np.interp(q_interp, q_plus, sd_plus.x)
 
     x_mean = (x_interp_plus - x_interp_minus)/2
+    x_initial = (x_interp_plus + x_interp_minus)/2
     x_mean_evenly = np.linspace(x_mean.min(), x_mean.max(), len(x_mean))
     q_interp_evenly = np.interp(x_mean_evenly, x_mean, q_interp)
 
@@ -41,7 +47,12 @@ def tilt_reconstruction2(profile1, profile2):
             'q_plus': q_plus,
             'q_minus': q_minus,
             'q_interp': q_interp,
+            'q_interp_evenly': q_interp_evenly,
             'x_mean': x_mean,
+            'x_mean_evenly': x_mean_evenly,
+            'x_interp_minus': x_interp_minus,
+            'x_interp_plus': x_interp_plus,
+            'x_initial': x_initial,
             }
     return outp
 
@@ -60,12 +71,14 @@ def get_mean_profile(profile_list0, outp='profile', size=5000, cutoff=0.02):
 
     squares_mat = np.zeros([len(profile_list)]*2, float)
 
+    min_t = min(bp._xx[0] for bp in profile_list)
+    max_t = max(bp._xx[-1] for bp in profile_list)
+    tt = np.linspace(min_t, max_t, size)
     for n_row in range(len(squares_mat)):
         for n_col in range(n_row):
             bp1 = profile_list[n_row]
             bp2 = profile_list[n_col]
-            tt = np.linspace(min(bp1.time[0], bp2.time[0]), max(bp1.time[-1], bp2.time[-1]), size)
-            minus = np.interp(tt, bp1.time, bp1.charge_dist, left=0, right=0) - np.interp(tt, bp2.time, bp2.charge_dist, left=0, right=0)
+            minus = np.interp(tt, bp1._xx, bp1._yy, left=0, right=0) - np.interp(tt, bp2._xx, bp2._yy, left=0, right=0)
             squares_mat[n_row,n_col] = squares_mat[n_col,n_row] = np.sum(minus**2)
 
     squares = squares_mat.sum(axis=1)
@@ -223,8 +236,16 @@ streaking_dict = {
         'SATBD02-DSCR050': 'X',
         }
 
+def straighten_out_phase(phases):
+    phases = phases.copy()
+    phase_old = phases[0]
+    for n_phase, phase in enumerate(phases[1:], 1):
+        if abs(phase - phase_old) > 180:
+            phases[n_phase] += 360
+        phase_old = phases[n_phase]
+    return phases
 
-def analyze_blmeas(file_or_dict, force_charge=None, force_cal=None, title=None, plot_all_images=False, error_of_the_average=True, separate_calibrations=False, current_cutoff=0.1e3, data_loader_options=None, streaking_direction=None):
+def analyze_blmeas(file_or_dict, force_charge=False, force_cal=False, title=None, plot_all_images=False, error_of_the_average=True, separate_calibrations=False, current_cutoff=0.1e3, data_loader_options=None, streaking_direction=None, aggressive_cutoff=True, forced_charge=None, forced_cal=None):
 
     outp = {}
     if type(file_or_dict) is dict:
@@ -237,26 +258,15 @@ def analyze_blmeas(file_or_dict, force_charge=None, force_cal=None, title=None, 
     processed_data = data['Processed data']
 
     if data_loader_options is None:
-        data_loader_options = config.get_default_data_loader_options()
-        data_loader_options.update({
-                'subtract_quantile': 0.5,
-                'subtract_absolute': None,
-                'void_cutoff': [None, None],
-                'cutX': None,
-                'cutY': None,
-                'screen_cutoff': 0,
-                'screen_cutoff_relative': True,
-                'screen_cutoff_edge_points': 10,
-                'screen_cutoff_relative_factor': 2,
-                })
-
+        data_loader_options = config.get_blmeas_data_loader_options()
     energy_eV = data['Input data']['beamEnergy']*1e6
+    outp['energy_eV'] = energy_eV
     _ii = processed_data['Current profile_image_0']
     _tt = processed_data['Good region time axis_image_0']
-    charge0 = np.abs(np.trapz(_ii, _tt*1e-15))
+    charge0 = np.abs(trapz(_ii, _tt*1e-15))
     outp['charge0'] = charge0
     if force_charge:
-        charge = force_charge
+        charge = forced_charge
     else:
         charge = charge0
     outp['charge'] = charge
@@ -280,7 +290,6 @@ def analyze_blmeas(file_or_dict, force_charge=None, force_cal=None, title=None, 
     calibrations_err = []
     all_projections = []
     all_streaked_axes = []
-    all_phases_plot = []
     all_phases_rad = []
     all_fits = []
 
@@ -297,15 +306,9 @@ def analyze_blmeas(file_or_dict, force_charge=None, force_cal=None, title=None, 
         else:
             phases_deg = _phases_deg.astype(float).copy()
         outp[zero_crossing]['phases_raw'] = phases_deg.copy()
-        #phases_deg0 = phases_deg.copy()
-        phase_old = phases_deg[0]
-        for n_phase, phase in enumerate(phases_deg[1:], 1):
-            if abs(phase - phase_old) > 180:
-                phases_deg[n_phase] += 360
-            phase_old = phases_deg[n_phase]
+
+        phases_deg = straighten_out_phase(phases_deg)
         outp[zero_crossing]['phases_deg'] = phases_deg
-        #print(phases_deg0)
-        #print(phases_deg)
 
         images = processed_data['Beam images'+zc_str].astype(float)
         x_axis = processed_data['x axis'+zc_str].astype(float)*1e-6
@@ -402,17 +405,9 @@ def analyze_blmeas(file_or_dict, force_charge=None, force_cal=None, title=None, 
             calibrations.append(calibration)
             calibrations_err.append(calibration_error)
 
-            if zero_crossing == 2:
-                phases_plot = phases_deg - 180
-            else:
-                phases_plot = phases_deg.copy()
-            phases_plot -= phases_plot.mean()
-            outp[zero_crossing]['phases_plot'] = phases_plot
-            all_phases_plot.append(phases_plot)
-
             for n_phase, phase_deg in enumerate(phases_deg):
                 if plot_all_images:
-                    figs, all_sps = data_objs[n_phase].plot_all(2, 3, title='Phase %.3f' % phase_deg, plot_kwargs={'sqrt': True}, subplots_adjust_kwargs={'wspace': 0.35})
+                    figs, all_sps = data_objs[n_phase].plot_all(2, 3, title='Zc %i Phase %.3f (number %i)' % (zero_crossing, phase_deg, n_phase), plot_kwargs={'sqrt': True}, subplots_adjust_kwargs={'wspace': 0.35})
                     all_sps2 = []
                     for sps in all_sps:
                         all_sps2.extend(sps)
@@ -432,7 +427,7 @@ def analyze_blmeas(file_or_dict, force_charge=None, force_cal=None, title=None, 
         calibrations = np.array(calibrations)
         calibrations_err = np.array(calibrations_err)
     else:
-        calibrations = np.array([force_cal, -force_cal])
+        calibrations = np.array([forced_cal, -forced_cal])
         calibrations_err = None
 
     if len(zero_crossings) == 2 and n_phases >= 2:
@@ -455,7 +450,7 @@ def analyze_blmeas(file_or_dict, force_charge=None, force_cal=None, title=None, 
         outp['phase_cross_abs'] = None
 
     if force_cal:
-        weighted_calibration = abs(force_cal)
+        weighted_calibration = abs(forced_cal)
 
     voltages, beamsizes, beamsizes_err = np.zeros(3), np.zeros(3)*np.nan, np.zeros(3)*np.nan
     outp['beamsizes'] = beamsizes
@@ -465,17 +460,17 @@ def analyze_blmeas(file_or_dict, force_charge=None, force_cal=None, title=None, 
     outp['calibrations_err'] = calibrations_err
     outp['weighted_calibration'] = weighted_calibration
     outp['all_phases_rad'] = np.array(all_phases_rad)
-    outp['all_phases_plot'] = np.array(all_phases_plot)
     outp['separate_calibrations'] = separate_calibrations
 
     for ctr, (zero_crossing, axis, projections) in enumerate(zip(zero_crossings, all_streaked_axes, all_projections)):
         if force_cal:
-            cal = abs(force_cal)*np.sign(calibrations[ctr])
+            cal = abs(forced_cal)*np.sign(calibrations[ctr])
             #print(calibrations[ctr], cal)
         elif separate_calibrations:
             cal = calibrations[ctr]
         else:
             cal = weighted_calibration*np.sign(calibrations[ctr])
+        outp[zero_crossing]['applied_calibration'] = cal
         #print('Calibration for zero crossing %i: %.2f um/fs' % (zero_crossing, cal/1e9))
 
         calibrations[ctr] = cal
@@ -500,7 +495,11 @@ def analyze_blmeas(file_or_dict, force_charge=None, force_cal=None, title=None, 
             profile = beam_profile.BeamProfile(time, proj, energy_eV, charge)
             cutoff_factor = current_cutoff*(time[1]-time[0])/profile.charge_dist.max()
             gauss[n_phase, n_image] = profile.gaussfit.sigma
-            profile.aggressive_cutoff(cutoff_factor)
+            if aggressive_cutoff:
+                profile.aggressive_cutoff(cutoff_factor)
+            else:
+                profile.cutoff(cutoff_factor)
+            profile.cutoff(cutoff_factor)
             profile.crop()
             all_profiles.append(profile)
             fwhm[n_phase, n_image] = profile.fwhm()
@@ -551,4 +550,321 @@ def analyze_blmeas(file_or_dict, force_charge=None, force_cal=None, title=None, 
         outp['corrected_profile'] = tilt_reconstruction2(outp[1]['representative_profile'], outp[2]['representative_profile'])['corrected_profile']
 
     return outp
+
+def analyze_separate_measurements(file_or_dict1, file_or_dict2, force_cal1, force_cal2, do_plot=False, **blmeas_kwargs):
+    assert force_cal1 == -force_cal2
+
+    result1 = analyze_blmeas(file_or_dict1, force_cal=force_cal1, **blmeas_kwargs)
+    result2 = analyze_blmeas(file_or_dict2, force_cal=force_cal2, **blmeas_kwargs)
+    return analyze_separate_results(result1, result2, do_plot=do_plot)
+
+def analyze_separate_results(result1, result2, do_plot=False):
+    outp = {}
+    outp['result1'] = result1
+    outp['result2'] = result2
+
+    if do_plot:
+        plot_results.plot_blmeas_analysis(result1)
+        plot_results.plot_blmeas_analysis(result2)
+
+    representative_profiles = [result1[1]['representative_profile'], result2[1]['representative_profile']]
+    mean_charge = np.mean([x.total_charge for x in representative_profiles])
+
+    for profile in representative_profiles:
+        profile.total_charge = mean_charge
+        profile.center('Mean')
+
+    outp['corrected_profile'] = tilt_reconstruction2(*representative_profiles)['corrected_profile']
+    return outp
+
+
+def get_projections(images, x_axis, y_axis, charge, streaking_direction):
+
+    data_loader_options = config.get_blmeas_data_loader_options()
+    if len(images.shape) == 4:
+        n_phases, n_images, len_y, len_x = images.shape
+        images_reshaped = images.reshape(n_phases*n_images, len_y, len_x)
+    else:
+        images_reshaped = images
+
+    zc_data = data_loader.DataLoaderSimple(images_reshaped, x_axis, y_axis, charge, 1, data_loader_options)
+    zc_data.prepare_data()
+    #zc_data.init_images()
+    zc_data.init_screen_distributions(streaking_direction)
+
+    if streaking_direction == 'Y':
+        axis = y_axis
+        projections = zc_data.image_data.sum(axis=2)
+    elif streaking_direction == 'X':
+        axis = x_axis
+        projections = zc_data.image_data.sum(axis=1)
+    example_image = image_analysis.Image(images_reshaped[len(images_reshaped)//2], x_axis, y_axis, charge=charge)
+    return axis, projections, example_image
+
+def analyze_zero_crossing(phases_deg, projections, centroids, tds_freq, example_image):
+
+    phases_deg0 = phases_deg.copy()
+    phases_deg = np.ravel(phases_deg)
+    #mask = np.ones_like(phases_deg, bool)
+    #for ctr, phase in enumerate(phases_deg[:-1]):
+    #    if abs(phases_deg[ctr+1] - phases_deg[ctr]) > 10:
+    #        mask[:ctr+1] = 0
+    #if np.any(mask == 0):
+    #    print('Removed %i images due to wrong phase' % (mask==0).sum())
+
+
+    #phases_deg = phases_deg[mask]
+    #projections = projections[mask]
+    #centroids = centroids[mask]
+
+    phases_deg = straighten_out_phase(phases_deg)
+
+    phases_rad = phases_deg * np.pi / 180
+    fit_phase_delta = np.mean(phases_rad)
+    phases_rad_fit = phases_rad - fit_phase_delta
+
+    notnan = ~np.isnan(centroids)
+    p, cov = np.polyfit(phases_rad_fit[notnan], centroids[notnan], 1, cov=True)
+    calibration = p[0] * 2*np.pi*tds_freq
+    calibration_err = np.sqrt(cov[0,0]) * 2*np.pi*tds_freq
+    #print('Calibration: %.3f+/-%.3f um/fs' % (calibration/1e9, calibration_err/1e9))
+
+    poly = np.poly1d(p)
+    centroids_fit = poly(phases_rad_fit)
+    residuals = centroids - centroids_fit
+
+    outp = {
+            'centroids': centroids,
+            'projections': projections,
+            'example_image': example_image,
+            'polyfit': p,
+            'centroids_fit': centroids_fit,
+            'calibration_fit': calibration,
+            'calibration_fit_err': calibration_err,
+            'phases_deg': phases_deg,
+            'phases_deg0': phases_deg0,
+            'x_axis': example_image.x_axis,
+            'y_axis': example_image.y_axis,
+            'n_images': len(projections),
+            'n_phases': len(phases_deg),
+            'charge': example_image.charge,
+            'residuals': residuals,
+            }
+    return outp
+
+class LongitudinalBeamMeasurement:
+    def __init__(self, data_files_or_dict, **kwargs):
+        self.analysis_config = {
+                'force_calibration': False,
+                'forced_calibration': 0,
+                'current_cutoff': 5,
+                'aggressive_cutoff': True,
+                'force_charge': False,
+                'forced_charge': 200e-12,
+                }
+        self.analysis_config.update(kwargs)
+        if type(data_files_or_dict) is dict:
+            self.data = data_files_or_dict
+        elif type(data_files_or_dict) is str:
+            self.data = h5_storage.loadH5Recursive(data_files_or_dict)
+        elif type(data_files_or_dict) in (list, tuple) and len(data_files_or_dict) == 2:
+            self.data = h5_storage.loadH5Recursive(data_files_or_dict[0])
+            self.data['input']['measure_both_zc'] = True
+            data2 = h5_storage.loadH5Recursive(data_files_or_dict[1])
+            scans1 = sorted(self.data['raw_data'].keys())
+            scans2 = sorted(data2['raw_data'].keys())
+            raw_data0 = self.data['raw_data']
+            self.data['raw_data'] = {
+                    'scan0000': raw_data0[scans1[0]],
+                    'scan0001': data2['raw_data'][scans2[0]],
+                    }
+            if len(scans1) > 1:
+                self.data['raw_data']['scan0002'] = raw_data0[scans1[1]]
+        else:
+            raise ValueError('Cannot deal with data_filesor_dict', data_files_or_dict)
+
+    def analyze_current_measurement(self):
+        data = self.data
+        self.scans = sorted(data['raw_data'].keys())
+        self.tds_name = data['input']['tds']
+        self.tds_freq = tds_freq_dict[self.tds_name]
+        self.phase_pv = self.tds_name+'-RLLE-DSP'
+        self.zero_crossings = [1, 2] if data['input']['measure_both_zc'] else [1, ]
+        self.unstreaked_measured = len(self.scans) > len(self.zero_crossings)
+        try:
+            self.voltage = data['snapshot'][self.scans[0]][self.tds_name+'-RSYS']['SET-ACC-VOLT']*1e6
+        except KeyError:
+            print('No voltage in snapshot')
+            self.voltage = 1
+
+        all_charge = []
+        charge_bpm_name = data['input']['charge_bpm_name']
+        for scan in self.scans:
+            charge_dict = data['raw_data'][scan][charge_bpm_name]
+            this_charge = np.ravel(charge_dict['Q1']['data'])
+            if 'SATMA02' not in charge_bpm_name:
+                this_charge += np.ravel(charge_dict['Q2']['data'])
+            charge_list = list(this_charge*1e-12)
+            all_charge.extend(charge_list)
+        charge0 = np.median(all_charge)
+        charge = self.analysis_config['forced_charge'] if self.analysis_config['force_charge'] else charge0
+
+        result = self.result = {
+                'charge0': charge0,
+                'charge': charge,
+                'zero_crossings': self.zero_crossings,
+                'calibrations': np.zeros(2, float),
+                'calibrations_err': np.zeros(2, float),
+                'voltages': np.array([0, 0, 0], float),
+                'beamsizes': np.array([0, 0, 0], float),
+                'beamsizes_err': np.array([0, 0, 0], float),
+                'input': self.data['input'],
+                'analysis_config': self.analysis_config
+                }
+
+        for ctr, (zero_crossing, scan) in enumerate(zip(self.zero_crossings, self.scans)):
+            phases_deg = data['raw_data'][scan][self.phase_pv]['PHASE-VS']['data']
+            images = data['raw_data'][scan]['image']['data'].astype(float)
+            x_axis = data['raw_data'][scan]['x_axis']['data'].astype(float)*1e-6
+            y_axis = data['raw_data'][scan]['y_axis']['data'].astype(float)*1e-6
+
+            while len(x_axis.shape) > 1:
+                x_axis = x_axis[0]
+            while len(y_axis.shape) > 1:
+                y_axis = y_axis[0]
+
+            if x_axis[1] < x_axis[0]:
+                x_axis = x_axis[::-1]
+                images = images[...,::-1]
+            if y_axis[1] < y_axis[0]:
+                y_axis = y_axis[::-1]
+                images = images[...,::-1,:]
+
+            axis, projections, example_image = get_projections(images, x_axis, y_axis, charge, self.data['input']['streaking_direction'])
+
+            profiles = [beam_profile.AnyProfile(axis, proj) for proj in projections]
+            means = [p.mean() for p in profiles]
+            ref_ctr = np.argsort(means)[len(means)//2]
+            deltas = np.array([p.cross_correlate_shift(profiles[ref_ctr]) for p in profiles])+means[ref_ctr]
+
+            result[zero_crossing] = analyze_zero_crossing(phases_deg, projections, deltas, self.tds_freq, example_image)
+
+        print('Calibrations in um/fs:', np.array([result[zero_crossing]['calibration_fit'] for zero_crossing in self.zero_crossings])/1e9)
+        self.calc_current_profiles()
+
+        return result
+
+    def calc_current_profiles(self):
+        result = self.result
+        streaking_direction = self.data['input']['streaking_direction']
+        for zero_crossing in result['zero_crossings']:
+            result['calibrations'][zero_crossing-1] = result[zero_crossing]['calibration_fit']
+            result['calibrations_err'][zero_crossing-1] = result[zero_crossing]['calibration_fit_err']
+            result['voltages'][(zero_crossing-1)*2] = self.voltage*(-1)**zero_crossing
+            has_cal = 'calibration_fit' in result[zero_crossing]
+            if self.analysis_config['force_calibration']:
+                cal = self.analysis_config['forced_calibration']
+                if has_cal:
+                    cal = abs(cal) * np.sign(result[zero_crossing]['calibration_fit'])
+            elif has_cal:
+                cal = result[zero_crossing]['calibration_fit']
+            else:
+                raise ValueError('Calibration must be specified!')
+            result[zero_crossing]['applied_calibration'] = cal
+
+            axis = result[zero_crossing]['%s_axis' % streaking_direction.lower()] / cal
+            projections = result[zero_crossing]['projections']
+
+            if axis[1] < axis[0]:
+                axis = axis[::-1]
+                projections = projections[:,::-1]
+
+            fwhm = result[zero_crossing]['fwhm'] = np.zeros(len(projections), float)
+            rms = result[zero_crossing]['rms'] = fwhm.copy()
+            gauss = result[zero_crossing]['gauss'] = fwhm.copy()
+
+            all_profiles = []
+            result[zero_crossing]['profiles'] = all_profiles
+
+            for ctr, proj in enumerate(projections):
+                profile = beam_profile.BeamProfile(axis, proj, 1, result[zero_crossing]['charge'])
+                cutoff_factor = self.analysis_config['current_cutoff']*(axis[1]-axis[0])/profile.charge_dist.max()
+                gauss[ctr] = profile.gaussfit.sigma
+                if cutoff_factor <= 1:
+                    if self.analysis_config['aggressive_cutoff']:
+                        profile.aggressive_cutoff(cutoff_factor)
+                    else:
+                        profile.cutoff(cutoff_factor)
+                else:
+                    print('Cutoff factor too large. No cutoff!')
+                profile.crop()
+                all_profiles.append(profile)
+                fwhm[ctr] = profile.fwhm()
+                rms[ctr] = profile.rms()
+
+            mean_profile = get_mean_profile(all_profiles)
+            result[zero_crossing]['representative_profile'] = mean_profile
+            result['beamsizes'][(zero_crossing-1)*2] = np.nanmean(rms) * abs(cal)
+            result['beamsizes_err'][(zero_crossing-1)*2] = np.nanstd(rms) * abs(cal)
+
+        if len(result['zero_crossings']) == 2:
+            result['corrected_profile'] = tilt_reconstruction2(result[1]['representative_profile'], result[2]['representative_profile'])['corrected_profile']
+        else:
+            result['corrected_profile'] = None
+
+        if len(result['zero_crossings']) == 2:
+            a1, b1 = result[1]['polyfit']
+            a2, b2 = result[2]['polyfit']
+            phase_cross_rel = (b2 - b1)/(a1 - a2)
+            phase_cross_abs = phase_cross_rel + result[1]['phases_deg0'].mean()/180*np.pi
+            result['phase_cross_rel'] = phase_cross_rel
+            result['phase_cross_abs'] = phase_cross_abs
+
+        cals_applied = []
+        for zero_crossing in result['zero_crossings']:
+            cals_applied.append(result[zero_crossing]['applied_calibration'])
+        cal_applied = np.mean(np.abs(cals_applied))
+
+        if self.unstreaked_measured:
+            scan = self.scans[-1]
+            data = self.data
+            images = data['raw_data'][scan]['image']['data'].astype(float)
+            x_axis = data['raw_data'][scan]['x_axis']['data'].astype(float)*1e-6
+            y_axis = data['raw_data'][scan]['y_axis']['data'].astype(float)*1e-6
+
+            while len(x_axis.shape) > 1:
+                x_axis = x_axis[0]
+            while len(y_axis.shape) > 1:
+                y_axis = y_axis[0]
+
+            axis = x_axis if streaking_direction == 'X' else y_axis
+            projections = images.sum(axis=(1 if streaking_direction == 'X' else 2))
+            sizes = [gaussfit.GaussFit(axis, projection).sigma for projection in projections]
+            median_size = np.nanmedian(sizes)
+            result['beamsizes'][1] = median_size
+            result['beamsizes_err'][1] = np.nanstd(sizes)
+            result['resolution'] = median_size / cal_applied
+
+        beamsizes = result['beamsizes']
+        beamsizes_err = result['beamsizes_err']
+        result['beamsizes_sq_err'] = beamsizes_sq_err = 2*beamsizes*beamsizes_err
+        if len(result['zero_crossings']) == 2:
+            voltages = result['voltages']
+            if beamsizes[1] != 0:
+                popt, pcov = np.polyfit(voltages, beamsizes**2, 2, w=1/beamsizes_sq_err, cov='unscaled')
+                result['parabola_popt'] = popt
+
+                par_fit = np.poly1d(popt)
+                xx = np.linspace(voltages[0], voltages[2], 100)
+                yy = par_fit(xx)
+                result['parabola_x'] = xx
+                result['parabola_y'] = yy
+
+                corr_rms_blen = np.sqrt(popt[0])*self.voltage/cal_applied
+                corr_rms_blen_err = corr_rms_blen/(2*popt[0])*np.sqrt(pcov[0,0])
+                resolution = beamsizes[1] / cal_applied
+                result['resolution'] = resolution
+                result['corr_rms_blen'] = corr_rms_blen
+                result['corr_rms_blen_err'] = corr_rms_blen_err
+        return result
 

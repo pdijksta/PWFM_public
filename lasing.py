@@ -14,6 +14,8 @@ from . import image_analysis
 
 espread_current_exponent = 2./3.
 
+trapz = np.trapezoid if hasattr(np, 'trapezoid') else np.trapz
+
 def power_Eloss(slice_current, slice_Eloss_eV):
     power = slice_current * slice_Eloss_eV
     #power[power<0] = 0
@@ -29,7 +31,7 @@ def power_Eloss_err(slice_time, slice_current, slice_E_on, slice_E_off, slice_cu
     power_err = np.sqrt(err_sq_1+err_sq_2+err_sq_3)
     power[mask0] = 0
     power_err[mask0] = 0
-    energy = np.trapz(power, slice_time)
+    energy = trapz(power, slice_time)
     return {
             'time': slice_time,
             'power': power,
@@ -41,7 +43,7 @@ def power_Espread(slice_t, slice_current, slice_Espread_sqr_increase, E_total=No
     power0 = slice_current**espread_current_exponent * slice_Espread_sqr_increase * photon_energy_factors
     if norm_factor is None:
         mask = np.ones_like(slice_t, dtype=bool)
-        integral = np.trapz(power0[mask], slice_t[mask])
+        integral = trapz(power0[mask], slice_t[mask])
         power = power0/integral*E_total
     else:
         power = power0*norm_factor
@@ -56,7 +58,7 @@ def power_Espread_err(slice_t, slice_current, slice_Espread_on_sq, slice_Espread
     power0 = slice_current**exp * slice_Espread_sqr_increase * photon_energy_factors
     power1 = power0.copy()
     power1[power0 < 0] = 0
-    integral = np.trapz(power1, slice_t)
+    integral = trapz(power1, slice_t)
 
     if norm_factor is None:
         norm_factor = E_total/integral
@@ -66,7 +68,7 @@ def power_Espread_err(slice_t, slice_current, slice_Espread_on_sq, slice_Espread
     power0_err_3 = slice_current**(2/3) * photon_energy_factors * slice_Espread_on_sq_err
     power0_err = np.sqrt(power0_err_1**2+power0_err_2**2+power0_err_3**2)
     power_err = power0_err*norm_factor
-    energy = np.trapz(power, slice_t)
+    energy = trapz(power, slice_t)
 
     return {
             'time': slice_t,
@@ -542,17 +544,70 @@ class LasingReconstructionImagesBase:
     def convert_y_single(self, image):
         return image.y_to_eV(self.dispersion, self.energy_eV, ref_y=self.ref_y)
 
-    def convert_x_linear(self, factor):
+    #def convert_x_linear(self, factor):
+    #    self.images_tE = []
+    #    self.profiles = []
+    #    for ctr, img in enumerate(self.images_E):
+    #        new_img = img.x_to_t_linear(factor, mean_to_zero=True, current_cutoff=self.lasing_options['current_cutoff'])
+    #        self.images_tE.append(new_img)
+    #        new_profile = beam_profile.BeamProfile(new_img.x_axis, new_img.image.sum(axis=-2), self.energy_eV, self.total_charge)
+    #        self.profiles.append(new_profile)
+
+    def convert_x_linear(self, enforce_median_rms=None, enforce_rms=None, min_factor=None, max_factor=None):
+        factor = self.lasing_options['x_linear_factor']
+        current_cutoff = self.lasing_options['current_cutoff']
+        if enforce_rms and enforce_median_rms:
+            raise ValueError('Cannot enforce both rms and median rms!')
+
+        def convert(factors):
+            self.images_tE = []
+            self.profiles = []
+            linear_factors = []
+            for img, factor2 in zip(self.images_E, factors):
+                if min_factor and abs(factor2) < min_factor:
+                    continue
+                if max_factor and abs(factor2) > max_factor:
+                    continue
+                new_img = img.x_to_t_linear(factor2, mean_to_zero=True, current_cutoff=current_cutoff)
+                new_profile = new_img.get_profile()
+                current = np.abs(new_profile.get_current())
+                new_profile.cutoff(current_cutoff/current.max())
+                new_profile.crop()
+                self.images_tE.append(new_img)
+                self.profiles.append(new_profile)
+                linear_factors.append(factor2)
+            self.linear_factors = np.array(linear_factors)
+
+        convert(np.array([factor]*len(self.images_E)))
+        rms_vals = np.array([profile.rms() for profile in self.profiles])
+        index_median = np.argsort(rms_vals)[len(rms_vals)//2]
+        self.profile = self.profiles[index_median]
+        self.median_rms = rms_vals[index_median]
+
+        if enforce_median_rms:
+            factors = factor*self.median_rms/rms_vals
+            convert(factors)
+
+        if enforce_rms is not None:
+            factors = factor*enforce_rms/rms_vals
+            convert(factors)
+        rms_vals = np.array([profile.rms() for profile in self.profiles])
+        index_median = np.argsort(rms_vals)[len(rms_vals)//2]
+        self.median_rms = rms_vals[index_median]
+
+
+
+    def convert_x_modelfree(self):
         self.images_tE = []
-        self.profiles = []
+        all_revert = []
         for ctr, img in enumerate(self.images_E):
-            new_img = img.x_to_t_linear(factor, mean_to_zero=True, current_cutoff=self.lasing_options['current_cutoff'])
+            new_img, revert, _, _ = img.x_to_t_modelfree(self.profile, x_scale_factor=self.lasing_options['x_to_t_x_factor'], t_scale_factor=self.lasing_options['x_to_t_time_factor'])
             self.images_tE.append(new_img)
-            new_profile = beam_profile.BeamProfile(new_img.x_axis, new_img.image.sum(axis=-2), self.energy_eV, self.total_charge)
-            self.profiles.append(new_profile)
+            all_revert.append(revert)
+        assert all(all_revert) or not any(all_revert)
 
     def generate_all_slice_dict(self, slice_method):
-        all_mean = np.zeros([len(self.images_tE), self.n_slices], dtype=float)
+        all_mean = np.zeros([len(self.images_tE), len(self.slice_dicts[0]['slice_x'])], dtype=float)
         all_sigma = all_mean.copy()
         all_x = all_mean.copy()
         all_current = all_mean.copy()
@@ -700,6 +755,40 @@ class LasingReconstructionImagesBase:
         self.median_meas_screen_index = np.argsort(np.array(rms_arr))[len(self.meas_screens)//2]
         self.meas_screen_centroids = np.array([abs(x.mean()) for x in self.meas_screens])
 
+    def process_data(self, ref_slice_dict=None, slice_fit=True):
+        self.convert_y()
+        x_conversion = self.lasing_options['x_conversion']
+        if x_conversion == 'wake':
+            if self.profile is None:
+                self.get_current_profiles()
+                self.set_profile()
+            self.wake_t, self.wake_x = self.calc_wake()
+            if self.lasing_options['adjust_beam_position']:
+                self.get_streaker_offsets()
+            self.convert_x_wake()
+        elif x_conversion  == 'linear':
+            self.convert_x_linear(enforce_median_rms=self.lasing_options['adjust_linear_factor'])
+            if self.profile is None:
+                self.set_profile()
+        elif x_conversion == 'modelfree':
+            self.convert_x_modelfree()
+        else:
+            raise ValueError(x_conversion)
+
+        if slice_fit:
+            self.slice_x()
+            self.fit_slice()
+
+            if ref_slice_dict is not None:
+                self.ref_slice_dict = ref_slice_dict
+            elif self.ref_slice_dict is None:
+                self.ref_slice_dict = self.slice_dicts[0]
+
+            if self.ref_slice_dict is None:
+                raise ValueError('No ref_slice_dict defined!')
+            self.interpolate_slice(self.ref_slice_dict)
+
+
 class LasingReconstructionImagesLinear(LasingReconstructionImagesBase):
     def __init__(self, identifier, filename_or_data, lasing_options, ref_y=None, ref_slice_dict=None):
         if type(filename_or_data) is dict:
@@ -717,48 +806,6 @@ class LasingReconstructionImagesLinear(LasingReconstructionImagesBase):
         matrix = lat.get_matrix(structure_name.replace('-', '.'), screen_name.replace('-', '.'))
         dispersion = {'X': matrix[2,5], 'Y': matrix[0,5]}[streaking_direction]
         LasingReconstructionImagesBase.__init__(self, identifier, energy_eV, dispersion, total_charge, ref_y, ref_slice_dict, lasing_options)
-
-    def convert_x_linear(self, enforce_median_rms=None, enforce_rms=None, min_factor=None, max_factor=None):
-        factor = self.lasing_options['x_linear_factor']
-        current_cutoff = self.lasing_options['current_cutoff']
-        if enforce_rms and enforce_median_rms:
-            raise ValueError('Cannot enforce both rms and median rms!')
-
-        def convert(factors):
-            self.images_tE = []
-            self.profiles = []
-            linear_factors = []
-            for img, factor2 in zip(self.images_E, factors):
-                if min_factor and abs(factor2) < min_factor:
-                    continue
-                if max_factor and abs(factor2) > max_factor:
-                    continue
-                new_img = img.x_to_t_linear(factor2, mean_to_zero=True, current_cutoff=current_cutoff)
-                new_profile = new_img.get_profile()
-                current = np.abs(new_profile.get_current())
-                new_profile.cutoff(current_cutoff/current.max())
-                new_profile.crop()
-                self.images_tE.append(new_img)
-                self.profiles.append(new_profile)
-                linear_factors.append(factor2)
-            self.linear_factors = np.array(linear_factors)
-
-        convert(np.array([factor]*len(self.images_E)))
-        rms_vals = np.array([profile.rms() for profile in self.profiles])
-        index_median = np.argsort(rms_vals)[len(rms_vals)//2]
-        self.profile = self.profiles[index_median]
-        self.median_rms = rms_vals[index_median]
-
-        if enforce_median_rms:
-            factors = factor*self.median_rms/rms_vals
-            convert(factors)
-
-        if enforce_rms is not None:
-            factors = factor*enforce_rms/rms_vals
-            convert(factors)
-        rms_vals = np.array([profile.rms() for profile in self.profiles])
-        index_median = np.argsort(rms_vals)[len(rms_vals)//2]
-        self.median_rms = rms_vals[index_median]
 
 
 class LasingReconstructionImages(LasingReconstructionImagesBase):
@@ -836,7 +883,7 @@ class LasingReconstructionImages(LasingReconstructionImagesBase):
                     self.get_current_profiles()
                 wake_t, wake_x = self.calc_wake(profile=self.profiles[ctr])
                 #img_cut = img.cut(wake_x.min(), wake_x.max())
-                img_tE = img.x_to_t(wake_x, wake_t, debug=False)
+                img_tE = img.x_to_t(wake_x, wake_t, debug=False, size_factor=self.lasing_options['x_to_t_time_factor'])
             else:
                 if self.beam_positions is None:
                     #img_cut = img.cut(x_min, x_max)
@@ -847,37 +894,6 @@ class LasingReconstructionImages(LasingReconstructionImagesBase):
                     img_tE = img.x_to_t(wake_x, wake_t, debug=False, current_profile=self.profile)
             self.images_tE.append(img_tE)
             self.cut_images.append(img_cut)
-
-    def process_data(self, ref_slice_dict=None, slice_fit=True):
-        self.convert_y()
-        x_conversion = self.lasing_options['x_conversion']
-        if x_conversion == 'wake':
-            if self.profile is None:
-                self.get_current_profiles()
-                self.set_profile()
-            self.wake_t, self.wake_x = self.calc_wake()
-            if self.lasing_options['adjust_beam_position']:
-                self.get_streaker_offsets()
-            self.convert_x_wake()
-        elif x_conversion  == 'linear':
-            self.convert_x_linear(self.lasing_options['x_linear_factor'])
-            if self.profile is None:
-                self.set_profile()
-        else:
-            raise ValueError(x_conversion)
-
-        if slice_fit:
-            self.slice_x()
-            self.fit_slice()
-
-            if ref_slice_dict is not None:
-                self.ref_slice_dict = ref_slice_dict
-            elif self.ref_slice_dict is None:
-                self.ref_slice_dict = self.slice_dicts[0]
-
-            if self.ref_slice_dict is None:
-                raise ValueError('No ref_slice_dict defined!')
-            self.interpolate_slice(self.ref_slice_dict)
 
 
 def interpolate_slice_dicts(ref, alter):

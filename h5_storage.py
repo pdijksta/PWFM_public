@@ -157,6 +157,8 @@ def loadH5Recursive(h5_file):
             saved_dict_curr[key] = new_dict = {}
             for new_key, new_group_or_val in group_or_val.items():
                 recurse_load(new_group_or_val, new_key, new_dict)
+            if all(key.startswith('list_entry_') for key in new_dict):
+                saved_dict_curr[key] = [new_dict['list_entry_%i' % index] for index in range(len(new_dict))]
         elif type_ == np.dtype('O') and hasval and type(group_or_val[()]) is bytes:
             saved_dict_curr[key] = group_or_val[()].decode()
         elif type_ == h5py._hl.dataset.Dataset:
@@ -164,7 +166,7 @@ def loadH5Recursive(h5_file):
             #if not hasattr(group_or_val, 'value'):
             #    print('Could not store key %s with type %s in dict' % (key, dtype))
             #    return
-            if dtype in (np.dtype('int64'), np.dtype('int32'), np.dtype('int16'), np.dtype('int8'), np.dtype('uint32'), np.dtype('uint16'), np.dtype('uint8'), np.dtype('uint64')):
+            if dtype in (np.dtype('int64'), np.dtype('int32'), np.dtype('int16'), np.dtype('int8'), np.dtype('uint32'), np.dtype('uint16'), np.dtype('uint8'), np.dtype('uint64'), np.dtype('complex128')):
                 saved_dict_curr[key] = np.array(group_or_val[()], dtype).squeeze()
                 if saved_dict_curr[key].size == 1:
                     saved_dict_curr[key] = int(saved_dict_curr[key])
