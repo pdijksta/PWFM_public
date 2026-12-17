@@ -427,7 +427,7 @@ class XfelDistanceScan:
             analyzer = Xfel_data(filename, filename, self.charge, self.energy_eV, self.pixelsize, init_plate_pos=self.init_plate_pos)
             analyzer.limit_images(1)
             analyzer.calibrate_screen0()
-            analyzer.tracker.find_beam_position_options['position_explore'] = 200e-6
+            analyzer.tracker.find_beam_position_options['position_explore'] = 300e-6
             distances.append(analyzer.calibrate_distance()['distance'])
         return np.array(distances)
 
@@ -461,7 +461,10 @@ class SingleSidedCalibration(logMsg.LogMsgBase):
         for ctr, filename in enumerate(filenames):
             analyzer = Xfel_data(filename, filename, init_distance=0, logger=self.logger, profile=self.ref_profile, charge=self.charge, energy_eV=self.energy_eV, pixelsize=self.pixelsize)
             analyzer.limit_images(self.images_per_file)
-            analyzer.tracker.find_beam_position_options['position_explore'] = 100e-6
+            analyzer.tracker.find_beam_position_options['position_explore'] = 300e-6
+            analyzer.tracker.reconstruct_gauss_options['sig_t_range'] = np.array([7, 200])*1e-15
+            analyzer.tracker.reconstruct_gauss_options['gauss_profile_t_range'] = 800e-15
+            analyzer.tracker.reconstruct_gauss_options['max_iterations'] = 7
             data = analyzer.raw_data
 
             if ctr == 0:
